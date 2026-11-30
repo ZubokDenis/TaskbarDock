@@ -113,6 +113,7 @@ namespace TaskbarDock {
                 Child = _itemsHost,
                 Height = 40,
                 Padding = new Thickness(8, 4, 8, 4),
+                Margin = new Thickness(0, 0, 0, 16),
                 BorderThickness = new Thickness(1),
                 RenderTransform = _slideTransform
             };
@@ -158,9 +159,10 @@ namespace TaskbarDock {
                 _overflowMonitorTimer.Stop();
                 IntPtr fg = NativeMethods.GetForegroundWindow();
                 NativeMethods.POINT pt;
+                double dpi = NativeMethods.GetWindowDpiScale(_hwnd);
                 bool cursorInBar = NativeMethods.GetCursorPos(out pt) &&
-                    pt.X >= this.Left && pt.X <= this.Left + this.ActualWidth &&
-                    pt.Y >= this.Top && pt.Y <= this.Top + this.ActualHeight;
+                    pt.X >= this.Left * dpi && pt.X <= (this.Left + this.ActualWidth) * dpi &&
+                    pt.Y >= this.Top * dpi && pt.Y <= (this.Top + this.ActualHeight) * dpi;
                 bool fgIsTray = (fg == NativeMethods.FindWindow("Shell_TrayWnd", null));
                 if (fg == _hwnd || (_flyout != null && fg == _flyout.Hwnd) || cursorInBar || fgIsTray) {
                     NativeMethods.SetForegroundWindow(_hwnd);
@@ -274,41 +276,33 @@ namespace TaskbarDock {
                 _slideTransform.BeginAnimation(TranslateTransform.YProperty, null);
                 this.BeginAnimation(Window.OpacityProperty, null);
                 this.Opacity = 1.0;
-                _rootBorder.Opacity = 1.0;
-                _slideTransform.Y = 0;
-                _rootBorder.IsHitTestVisible = false;
+                _rootBorder.Opacity = 0.0;
+                _slideTransform.Y = 16.0;
+                _rootBorder.IsHitTestVisible = true;
 
-                // Render crisp bitmap offscreen first; wait until Background priority so Show/Activate/Render fully settle before moving on-screen
-                this.Left = -30000;
-                this.Top = -30000;
+                double dpi = NativeMethods.GetWindowDpiScale(_hwnd);
+                this.Left = _targetLeft / dpi;
+                this.Top = _targetTop / dpi;
                 this.Show();
                 NativeMethods.SetForegroundWindow(_hwnd);
                 this.Activate();
 
-                this.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => {
+                var easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
+                this.Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() => {
                     if (!this.IsVisible || _isClosingAnim || Volatile.Read(ref _animGen) != gen) return;
-
-                    int startY = _targetTop + 10;
-                    var ptStart = new NativeMethods.POINT(_targetLeft, startY);
-                    var bfStart = new NativeMethods.BLENDFUNCTION {
-                        BlendOp = NativeMethods.AC_SRC_OVER,
-                        BlendFlags = 0,
-                        SourceConstantAlpha = 0,
-                        AlphaFormat = NativeMethods.AC_SRC_ALPHA
-                    };
-                    NativeMethods.UpdateLayeredWindow(_hwnd, IntPtr.Zero, ref ptStart, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0, ref bfStart, NativeMethods.ULW_ALPHA);
-
-                    RunUlwAnimation(gen, _targetLeft, startY, _targetTop, 0, 255, 165, easeOut: true, onCompleted: () => {
-                        if (!this.IsVisible || _isClosingAnim) return;
-                        this.Left = _targetLeft;
-                        this.Top = _targetTop;
-                        _rootBorder.IsHitTestVisible = true;
+                    var fadeIn = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = easeOut };
+                    var slideIn = new DoubleAnimation(16.0, 0.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = easeOut };
+                    slideIn.Completed += (s, e) => {
+                        if (!this.IsVisible || _isClosingAnim || Volatile.Read(ref _animGen) != gen) return;
                         _clockTimer.Start();
-                    });
+                    };
+                    _rootBorder.BeginAnimation(UIElement.OpacityProperty, fadeIn);
+                    _slideTransform.BeginAnimation(TranslateTransform.YProperty, slideIn);
                 }));
             } else {
-                this.Left = _targetLeft;
-                this.Top = _targetTop;
+                double dpi = NativeMethods.GetWindowDpiScale(_hwnd);
+                this.Left = _targetLeft / dpi;
+                this.Top = _targetTop / dpi;
                 _rootBorder.IsHitTestVisible = true;
                 NativeMethods.SetForegroundWindow(_hwnd);
                 this.Activate();
@@ -367,8 +361,9 @@ namespace TaskbarDock {
                 ApplyDockTheme();
                 if (posChanged) {
                     ComputeTargetPosition(out _targetLeft, out _targetTop);
-                    this.Left = _targetLeft;
-                    this.Top = _targetTop;
+                    double dpi = NativeMethods.GetWindowDpiScale(_hwnd);
+                    this.Left = _targetLeft / dpi;
+                    this.Top = _targetTop / dpi;
                 }
             }
         }
@@ -398,14 +393,23 @@ namespace TaskbarDock {
             if (_isClosingAnim) return;
             _isClosingAnim = true;
             _rootBorder.IsHitTestVisible = false;
-            RunUlwAnimation(gen, _targetLeft, _targetTop, _targetTop + 6, 255, 0, 110, easeOut: false, onCompleted: () => {
-                if (_isClosingAnim) {
+            var easeIn = new QuadraticEase { EasingMode = EasingMode.EaseIn };
+            var fadeOut = new DoubleAnimation(_rootBorder.Opacity, 0.0, TimeSpan.FromMilliseconds(110)) { EasingFunction = easeIn };
+            var slideOut = new DoubleAnimation(_slideTransform.Y, 10.0, TimeSpan.FromMilliseconds(110)) { EasingFunction = easeIn };
+            slideOut.Completed += (s, e) => {
+                if (_isClosingAnim && Volatile.Read(ref _animGen) == gen) {
                     _isClosingAnim = false;
                     IsOpenVolatile = false;
                     _rootBorder.IsHitTestVisible = true;
+                    _rootBorder.BeginAnimation(UIElement.OpacityProperty, null);
+                    _slideTransform.BeginAnimation(TranslateTransform.YProperty, null);
+                    _rootBorder.Opacity = 1.0;
+                    _slideTransform.Y = 0.0;
                     this.Hide();
                 }
-            });
+            };
+            _rootBorder.BeginAnimation(UIElement.OpacityProperty, fadeOut);
+            _slideTransform.BeginAnimation(TranslateTransform.YProperty, slideOut);
         }
 
         private void ApplyDockTheme() {
@@ -421,8 +425,9 @@ namespace TaskbarDock {
 
         private void ComputeTargetPosition(out int outLeft, out int outTop) {
             this.UpdateLayout();
-            double w = this.ActualWidth > 0 ? this.ActualWidth : this.DesiredSize.Width;
-            double h = 40;
+            double dpi = NativeMethods.GetWindowDpiScale(_hwnd);
+            double w = (this.ActualWidth > 0 ? this.ActualWidth : this.DesiredSize.Width) * dpi;
+            double h = 40.0 * dpi;
             var pb = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
 
             double centerX = (_dockRight > _dockLeft) ? ((_dockLeft + _dockRight) / 2.0) : (pb.Left + pb.Width / 2.0);
@@ -430,8 +435,8 @@ namespace TaskbarDock {
             if (left < pb.Left + 10) left = pb.Left + 10;
             if (left + w > pb.Right - 10) left = pb.Right - 10 - w;
 
-            double dockTop = (_dockTop > 0) ? _dockTop : (pb.Bottom - 48);
-            double top = dockTop - 10 - h;
+            double dockTop = (_dockTop > 0) ? _dockTop : (pb.Bottom - (int)Math.Round(48 * dpi));
+            double top = dockTop - Math.Round(10 * dpi) - h;
 
             outLeft = (int)Math.Round(left);
             outTop = (int)Math.Round(top);
@@ -608,23 +613,6 @@ namespace TaskbarDock {
             var clockBtn = CreateStripButton(clockStack, 68, "Дата и время", null, () => ToggleFlyoutFor(FlyoutKind.Calendar));
             _flyoutTiles[FlyoutKind.Calendar] = clockBtn;
             _itemsHost.Children.Add(clockBtn);
-
-            AddSeparator();
-
-            // 7. Settings gear
-            var gear = new Path {
-                Stroke = new SolidColorBrush(Color.FromRgb(236, 238, 246)),
-                StrokeThickness = 1.45,
-                StrokeStartLineCap = PenLineCap.Round,
-                StrokeEndLineCap = PenLineCap.Round,
-                Width = 14,
-                Height = 14,
-                Data = Geometry.Parse("M 7,4.2 A 2.8,2.8 0 1 1 6.99,4.2 M 7,0.8 L 7,2.5 M 7,11.5 L 7,13.2 M 0.8,7 L 2.5,7 M 11.5,7 L 13.2,7 M 2.6,2.6 L 3.8,3.8 M 10.2,10.2 L 11.4,11.4 M 11.4,2.6 L 10.2,3.8 M 3.8,10.2 L 2.6,11.4")
-            };
-            _itemsHost.Children.Add(CreateStripButton(gear, 28, "Настройки TaskbarDock", null, () => {
-                HideBar(immediate: true);
-                if (_onOpenSettings != null) _onOpenSettings();
-            }));
         }
 
         private void AddSeparator() {
@@ -705,12 +693,13 @@ namespace TaskbarDock {
                 return;
             }
             Border tile;
-            int centerX = (int)Math.Round(this.Left + this.ActualWidth / 2.0);
+            double dpi = NativeMethods.GetWindowDpiScale(_hwnd);
+            int centerX = (int)Math.Round((this.Left + this.ActualWidth / 2.0) * dpi);
             if (_flyoutTiles.TryGetValue(fk, out tile) && tile != null) {
                 Point p = tile.TranslatePoint(new Point(tile.ActualWidth / 2.0, 0), this);
-                centerX = (int)Math.Round(this.Left + p.X);
+                centerX = (int)Math.Round((this.Left + p.X) * dpi);
             }
-            int anchorBottomY = (int)Math.Round(this.Top - 8);
+            int anchorBottomY = (int)Math.Round((this.Top - 8) * dpi);
             string activeCode;
             lock (_snapLock) { activeCode = _snapshot.InputCode; }
             _flyout.ShowFlyout(fk, centerX, anchorBottomY, _config, _prevForegroundHwnd, activeCode);
@@ -729,12 +718,13 @@ namespace TaskbarDock {
                 _overflowMonitorTimer.Start();
             }
 
-            int centerX = (int)Math.Round(this.Left + 22);
+            double dpi = NativeMethods.GetWindowDpiScale(_hwnd);
+            int centerX = (int)Math.Round((this.Left + 22) * dpi);
             if (_overflowTile != null) {
                 Point p = _overflowTile.TranslatePoint(new Point(_overflowTile.ActualWidth / 2.0, 0), this);
-                centerX = (int)Math.Round(this.Left + p.X);
+                centerX = (int)Math.Round((this.Left + p.X) * dpi);
             }
-            int anchorBottomY = (int)Math.Round(this.Top - 8);
+            int anchorBottomY = (int)Math.Round((this.Top - 8) * dpi);
             string exactName;
             lock (_snapLock) { exactName = _snapshot.OverflowName; }
 

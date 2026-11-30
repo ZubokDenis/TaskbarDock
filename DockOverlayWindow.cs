@@ -78,10 +78,6 @@ namespace TaskbarDock {
                     ToggleTrayBar();
                 }
             };
-            this.DoubleClick += (s, e) => {
-                HideTrayBar();
-                if (_onOpenSettings != null) _onOpenSettings();
-            };
             this.VisibleChanged += (s, e) => {
                 if (!this.Visible) HideTrayBar();
             };

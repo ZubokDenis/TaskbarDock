@@ -10,6 +10,8 @@ namespace TaskbarDock {
 
         [STAThread]
         static void Main(string[] args) {
+            NativeMethods.EnableDpiAwareness();
+
             Process current = Process.GetCurrentProcess();
             Process[] existing = Process.GetProcessesByName(current.ProcessName);
             if (existing.Length > 1) {
@@ -59,15 +61,14 @@ namespace TaskbarDock {
             _engine = new DockEngine(ShowSettings);
             Logger.Log("DockEngine created.");
 
-            InitNotifyIcon();
-            Logger.Log("NotifyIcon initialized.");
             InitMessageWindow();
             Logger.Log("MessageWindow initialized.");
 
-            _settingsForm = new SettingsForm(_config, _engine, OnConfigChanged);
-            Logger.Log("SettingsForm created.");
             _engine.Start(_config);
             Logger.Log("DockEngine started.");
+
+            InitNotifyIcon();
+            Logger.Log("NotifyIcon initialized.");
 
             Application.ApplicationExit += (s, e) => Cleanup();
             AppDomain.CurrentDomain.ProcessExit += (s, e) => Cleanup();

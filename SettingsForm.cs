@@ -11,6 +11,7 @@ namespace TaskbarDock {
 
         private RadioButton _rbOnlyDock;
         private RadioButton _rbSplitDock;
+        private CheckBox _cbSplitTrayHoverOnly;
 
         private TrackBar _tbRadius;
         private Label _lblRadiusVal;
@@ -26,6 +27,7 @@ namespace TaskbarDock {
 
         private CheckBox _cbFloatOver;
         private CheckBox _cbAutoHideFullscreen;
+        private CheckBox _cbHoverOnlyInDockArea;
         private CheckBox _cbShowQuickSettingsBtn;
 
         private CheckBox _cbEnabled;
@@ -42,7 +44,7 @@ namespace TaskbarDock {
 
         private void InitializeComponent() {
             this.Text = "TaskbarDock — Настройки плавающего дока";
-            this.Size = new Size(540, 710);
+            this.Size = new Size(540, 768);
             this.FormBorderStyle = FormBorderStyle.FixedDialog;
             this.MaximizeBox = false;
             this.MinimizeBox = true;
@@ -86,26 +88,41 @@ namespace TaskbarDock {
             y += 68;
 
             // Mode Group
-            GroupBox gbMode = CreateGroupBox("Режим отображения", 16, y, 492, 85);
+            GroupBox gbMode = CreateGroupBox("Режим отображения", 16, y, 492, 114);
             _rbOnlyDock = new RadioButton {
                 Text = "Только док (скрыть пустые края панели, только приложения)",
                 Location = new Point(18, 22),
                 Size = new Size(460, 24),
                 Checked = true
             };
-            _rbOnlyDock.CheckedChanged += (s, e) => { if (_rbOnlyDock.Checked) ApplyChangesLive(); };
+            _rbOnlyDock.CheckedChanged += (s, e) => {
+                if (_cbSplitTrayHoverOnly != null) _cbSplitTrayHoverOnly.Enabled = _rbSplitDock.Checked;
+                if (_rbOnlyDock.Checked) ApplyChangesLive();
+            };
 
             _rbSplitDock = new RadioButton {
                 Text = "Раздельный док (док с приложениями + островок с часами)",
                 Location = new Point(18, 50),
                 Size = new Size(460, 24)
             };
-            _rbSplitDock.CheckedChanged += (s, e) => { if (_rbSplitDock.Checked) ApplyChangesLive(); };
+            _rbSplitDock.CheckedChanged += (s, e) => {
+                if (_cbSplitTrayHoverOnly != null) _cbSplitTrayHoverOnly.Enabled = _rbSplitDock.Checked;
+                if (_rbSplitDock.Checked) ApplyChangesLive();
+            };
+
+            _cbSplitTrayHoverOnly = new CheckBox {
+                Text = "Показывать островок только при наведении на правый нижний край",
+                Location = new Point(36, 78),
+                Size = new Size(442, 24),
+                Enabled = false
+            };
+            _cbSplitTrayHoverOnly.CheckedChanged += (s, e) => ApplyChangesLive();
 
             gbMode.Controls.Add(_rbOnlyDock);
             gbMode.Controls.Add(_rbSplitDock);
+            gbMode.Controls.Add(_cbSplitTrayHoverOnly);
             this.Controls.Add(gbMode);
-            y += 94;
+            y += 123;
 
             // Style Group
             GroupBox gbStyle = CreateGroupBox("Внешний вид и «Жидкое стекло»", 16, y, 492, 190);
@@ -167,7 +184,7 @@ namespace TaskbarDock {
             y += 200;
 
             // Behavior Group
-            GroupBox gbBehavior = CreateGroupBox("Поведение и функции", 16, y, 492, 115);
+            GroupBox gbBehavior = CreateGroupBox("Поведение и функции", 16, y, 492, 143);
             _cbFloatOver = new CheckBox {
                 Text = "Док поверх окон (развернутые окна заполняют весь экран под доком)",
                 Location = new Point(18, 24),
@@ -180,20 +197,31 @@ namespace TaskbarDock {
                 Location = new Point(18, 52),
                 AutoSize = true
             };
-            _cbAutoHideFullscreen.CheckedChanged += (s, e) => ApplyChangesLive();
+            _cbAutoHideFullscreen.CheckedChanged += (s, e) => {
+                if (_cbHoverOnlyInDockArea != null) _cbHoverOnlyInDockArea.Enabled = _cbAutoHideFullscreen.Checked;
+                ApplyChangesLive();
+            };
+
+            _cbHoverOnlyInDockArea = new CheckBox {
+                Text = "Открывать док только при наведении на область самого дока",
+                Location = new Point(36, 80),
+                AutoSize = true
+            };
+            _cbHoverOnlyInDockArea.CheckedChanged += (s, e) => ApplyChangesLive();
 
             _cbShowQuickSettingsBtn = new CheckBox {
                 Text = "Кнопка быстрых настроек справа в доке (меню настроек, звука, Wi-Fi)",
-                Location = new Point(18, 80),
+                Location = new Point(18, 108),
                 AutoSize = true
             };
             _cbShowQuickSettingsBtn.CheckedChanged += (s, e) => ApplyChangesLive();
 
             gbBehavior.Controls.Add(_cbFloatOver);
             gbBehavior.Controls.Add(_cbAutoHideFullscreen);
+            gbBehavior.Controls.Add(_cbHoverOnlyInDockArea);
             gbBehavior.Controls.Add(_cbShowQuickSettingsBtn);
             this.Controls.Add(gbBehavior);
-            y += 125;
+            y += 153;
 
             // Options Group
             GroupBox gbOpts = CreateGroupBox("Система и горячие клавиши", 16, y, 492, 80);
@@ -281,6 +309,8 @@ namespace TaskbarDock {
                 } else {
                     _rbOnlyDock.Checked = true;
                 }
+                _cbSplitTrayHoverOnly.Checked = _config.SplitTrayHoverOnly;
+                _cbSplitTrayHoverOnly.Enabled = (_config.Mode == 1);
 
                 _tbOpacity.Value = Math.Max(_tbOpacity.Minimum, Math.Min(_tbOpacity.Maximum, _config.TaskbarOpacity));
                 int pct = (int)Math.Round((_tbOpacity.Value / 255.0) * 100);
@@ -297,6 +327,8 @@ namespace TaskbarDock {
 
                 _cbFloatOver.Checked = _config.FloatOverWindows;
                 _cbAutoHideFullscreen.Checked = _config.AutoHideInFullscreen;
+                _cbHoverOnlyInDockArea.Checked = _config.HoverOnlyInDockArea;
+                _cbHoverOnlyInDockArea.Enabled = _config.AutoHideInFullscreen;
                 _cbShowQuickSettingsBtn.Checked = _config.ShowQuickSettingsButton;
 
                 _cbEnabled.Checked = _config.Enabled;
@@ -310,12 +342,14 @@ namespace TaskbarDock {
             if (_isLoadingUI) return;
 
             _config.Mode = _rbSplitDock.Checked ? 1 : 0;
+            _config.SplitTrayHoverOnly = _cbSplitTrayHoverOnly.Checked;
             _config.TaskbarOpacity = _tbOpacity.Value;
             _config.CornerRadius = _tbRadius.Value;
             _config.PaddingHorizontal = _tbPadding.Value;
             _config.MarginBottom = _tbMargin.Value;
             _config.FloatOverWindows = _cbFloatOver.Checked;
             _config.AutoHideInFullscreen = _cbAutoHideFullscreen.Checked;
+            _config.HoverOnlyInDockArea = _cbHoverOnlyInDockArea.Checked;
             _config.ShowQuickSettingsButton = _cbShowQuickSettingsBtn.Checked;
             _config.Enabled = _cbEnabled.Checked;
             _config.AutoStart = _cbAutoStart.Checked;
@@ -326,6 +360,7 @@ namespace TaskbarDock {
 
         private void ResetToDefaults() {
             _config.Mode = 0;
+            _config.SplitTrayHoverOnly = false;
             _config.TaskbarOpacity = 235;
             _config.CornerRadius = 16;
             _config.PaddingHorizontal = 16;
@@ -333,6 +368,7 @@ namespace TaskbarDock {
             _config.MarginTop = 4;
             _config.FloatOverWindows = true;
             _config.AutoHideInFullscreen = true;
+            _config.HoverOnlyInDockArea = false;
             _config.ShowQuickSettingsButton = true;
             _config.Enabled = true;
 

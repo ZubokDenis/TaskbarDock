@@ -4,6 +4,47 @@ using System.Text;
 
 namespace TaskbarDock {
     internal static class NativeMethods {
+        [DllImport("user32.dll")]
+        public static extern uint GetDpiForWindow(IntPtr hwnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+        [DllImport("shcore.dll")]
+        private static extern int SetProcessDpiAwareness(int awareness);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
+        public static void EnableDpiAwareness() {
+            try {
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+                if (SetProcessDpiAwarenessContext(new IntPtr(-4)) != IntPtr.Zero) return;
+            } catch { }
+            try {
+                // PROCESS_PER_MONITOR_DPI_AWARE = 2
+                if (SetProcessDpiAwareness(2) == 0) return;
+            } catch { }
+            try {
+                SetProcessDPIAware();
+            } catch { }
+        }
+
+        public static double GetWindowDpiScale(IntPtr hwnd) {
+            try {
+                if (hwnd != IntPtr.Zero) {
+                    uint dpi = GetDpiForWindow(hwnd);
+                    if (dpi >= 96) return dpi / 96.0;
+                }
+            } catch { }
+            try {
+                using (var g = System.Drawing.Graphics.FromHwnd(IntPtr.Zero)) {
+                    return g.DpiX / 96.0;
+                }
+            } catch { }
+            return 1.0;
+        }
+
         [DllImport("user32.dll", SetLastError = true)]
         public static extern IntPtr OpenDesktop(string lpszDesktop, uint dwFlags, bool fInherit, uint dwDesiredAccess);
 
@@ -91,6 +132,7 @@ namespace TaskbarDock {
         public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
 
         public const uint GW_HWNDPREV = 3;
+        public const uint GW_OWNER = 4;
 
         [DllImport("user32.dll")]
         public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
@@ -203,6 +245,7 @@ namespace TaskbarDock {
         public const int GWL_EXSTYLE = -20;
         public const int WS_CAPTION = 0x00C00000;
         public const int WS_EX_LAYERED = 0x00080000;
+        public const int WS_EX_TRANSPARENT = 0x00000020;
         public const int WS_EX_TOPMOST = 0x00000008;
         public const int WS_EX_TOOLWINDOW = 0x00000080;
         public const int WS_EX_NOACTIVATE = 0x08000000;

@@ -20,6 +20,8 @@ namespace TaskbarDock {
             public int LastOpacity = -1;
             public int LastMarginBottom = -1;
             public bool LastHasButton = false;
+            public bool LastShowApps = true;
+            public bool LastShowTray = false;
             public bool IsCustomRgnApplied = false;
 
             public bool IsFullscreenHidden = false;
@@ -61,6 +63,8 @@ namespace TaskbarDock {
                 LastOpacity = -1;
                 LastMarginBottom = -1;
                 LastHasButton = false;
+                LastShowApps = true;
+                LastShowTray = false;
                 IsCustomRgnApplied = false;
             }
         }
@@ -76,16 +80,21 @@ namespace TaskbarDock {
         private readonly object _lock = new object();
 
         private DockOverlayWindow _overlay;
+        private DockFrameOverlay _frameOverlay;
         private Thread _overlayThread;
         private Action _onOpenSettings;
 
         private bool _isFullscreenHidden = false;
         private bool _isHoverRevealed = false;
+        private bool _isAppsDockHovered = false;
+        private bool _isTrayIslandHovered = false;
         private bool _lastWindowFullscreen = false;
         private bool _isSearchOpen = false;
         private volatile bool _anySecondaryFullscreenOrHover = false;
         private IntPtr _lastLoggedSearchHwnd = IntPtr.Zero;
         private long _lastInDockZoneTick = 0;
+        private long _lastInAppsZoneTick = 0;
+        private long _lastInTrayZoneTick = 0;
         private long _lastWorkAreaEnforceTick = 0;
         private Dictionary<string, NativeMethods.RECT> _originalWorkAreas = new Dictionary<string, NativeMethods.RECT>();
         private bool _workAreaModified = false;
@@ -132,7 +141,12 @@ namespace TaskbarDock {
                 if (_running) return;
                 _running = true;
 
-                ManualResetEvent overlayReady = new ManualResetEvent(false);
+                _workerThread = new Thread(WorkerLoop);
+                _workerThread.IsBackground = true;
+                _workerThread.Name = "DockEngineWorker";
+                _workerThread.Start();
+                Logger.Log("Worker thread started.");
+
                 _overlayThread = new Thread(() => {
                     try {
                         IntPtr hDesk = NativeMethods.OpenDesktop("Default", 0, false, 0x01FF);
@@ -140,27 +154,22 @@ namespace TaskbarDock {
                             bool ok = NativeMethods.SetThreadDesktop(hDesk);
                             Logger.Log("OverlayThread SetThreadDesktop: " + ok);
                         }
+                        _frameOverlay = new DockFrameOverlay();
+                        IntPtr fh = _frameOverlay.Handle;
                         _overlay = new DockOverlayWindow(_config, _onOpenSettings);
                         IntPtr h = _overlay.Handle;
-                        Logger.Log("Overlay window created on OverlayThread: " + h.ToString("X"));
-                        overlayReady.Set();
+                        Logger.Log("Overlay window created on OverlayThread: " + h.ToString("X") + ", Frame: " + fh.ToString("X"));
+                        _mainTrayState.Reset();
+                        TriggerUpdate();
                         Application.Run(_overlay);
                     } catch (Exception ex) {
                         Logger.Log("OverlayThread error: " + ex);
-                        overlayReady.Set();
                     }
                 });
                 _overlayThread.SetApartmentState(ApartmentState.STA);
                 _overlayThread.IsBackground = true;
                 _overlayThread.Name = "DockOverlayThread";
                 _overlayThread.Start();
-                overlayReady.WaitOne(2000);
-
-                _workerThread = new Thread(WorkerLoop);
-                _workerThread.IsBackground = true;
-                _workerThread.Name = "DockEngineWorker";
-                _workerThread.Start();
-                Logger.Log("Worker thread started.");
             }
         }
 
@@ -178,10 +187,18 @@ namespace TaskbarDock {
                 try {
                     if (_overlay.InvokeRequired) {
                         _overlay.Invoke(new Action(() => {
+                            if (_frameOverlay != null && !_frameOverlay.IsDisposed) {
+                                _frameOverlay.Close();
+                                _frameOverlay.Dispose();
+                            }
                             _overlay.Close();
                             _overlay.Dispose();
                         }));
                     } else {
+                        if (_frameOverlay != null && !_frameOverlay.IsDisposed) {
+                            _frameOverlay.Close();
+                            _frameOverlay.Dispose();
+                        }
                         _overlay.Close();
                         _overlay.Dispose();
                     }
@@ -220,7 +237,9 @@ namespace TaskbarDock {
                     interval = _config.PollIntervalMs;
                 }
                 if (_config != null && _config.Enabled &&
-                    (_isSearchOpen || (_config.AutoHideInFullscreen && (_lastWindowFullscreen || _isFullscreenHidden || _isHoverRevealed || _anySecondaryFullscreenOrHover)))) {
+                    (_isSearchOpen ||
+                     (_config.Mode == 1 && _config.SplitTrayHoverOnly) ||
+                     (_config.AutoHideInFullscreen && (_lastWindowFullscreen || _isFullscreenHidden || _isHoverRevealed || _anySecondaryFullscreenOrHover)))) {
                     interval = Math.Min(interval, 50);
                 }
                 _wakeEvent.WaitOne(interval);
@@ -257,46 +276,90 @@ namespace TaskbarDock {
                 isShellDockActive = true;
             }
 
+            bool splitHoverOnly = (config.Mode == 1 && config.SplitTrayHoverOnly);
+            if (splitHoverOnly) {
+                UpdateSplitTrayIslandHover(primaryTray, config);
+            } else {
+                _isTrayIslandHovered = false;
+            }
+
             if (isFullOrMax) {
                 var pb = Screen.PrimaryScreen.Bounds;
-                NativeMethods.RECT trayRect;
-                int trayH = 48;
-                int dockTop = pb.Bottom - trayH;
-                if (NativeMethods.GetWindowRect(primaryTray, out trayRect) && trayRect.Height > 10 && trayRect.Height < 150) {
-                    trayH = trayRect.Height;
-                    if (trayRect.Top > pb.Top && trayRect.Top < pb.Bottom) {
-                        dockTop = trayRect.Top;
-                    } else {
-                        dockTop = pb.Bottom - trayH;
-                    }
-                }
+                int trayScreenLeft, trayScreenRight, dockTop;
+                GetTrayIslandScreenRange(primaryTray, out trayScreenLeft, out trayScreenRight, out dockTop);
 
                 long now = Environment.TickCount & 0x7FFFFFFF;
                 NativeMethods.POINT pt;
                 if (isStartOrSearchOpen) {
                     if (!_isHoverRevealed) Logger.Log("Revealing dock for Start Menu / Search.");
                     _isHoverRevealed = true;
+                    _isAppsDockHovered = true;
                     _lastInDockZoneTick = now;
+                    _lastInAppsZoneTick = now;
                 } else if (NativeMethods.GetCursorPos(out pt)) {
                     bool inPrimaryX = (pt.X >= pb.Left && pt.X < pb.Right);
+                    bool inTrayXEdge = (pt.X >= trayScreenLeft - 8 && pt.X <= trayScreenRight + 8);
                     bool atBottomEdge = inPrimaryX && pt.Y >= pb.Bottom - 5 && pt.Y <= pb.Bottom;
-                    bool inDockZone = inPrimaryX && pt.Y >= dockTop - 16 && pt.Y <= pb.Bottom;
 
-                    if (atBottomEdge) {
-                        if (!_isHoverRevealed) Logger.Log("Hover reveal triggered at bottom edge.");
-                        _isHoverRevealed = true;
-                        _lastInDockZoneTick = now;
-                    } else if (isShellDockActive || (_isHoverRevealed && inDockZone)) {
-                        _lastInDockZoneTick = now;
-                    } else if (_isHoverRevealed) {
-                        long elapsed = (now - _lastInDockZoneTick) & 0x7FFFFFFF;
-                        if (elapsed >= 280) {
-                            Logger.Log("Hover hide triggered after cursor left dock zone.");
-                            _isHoverRevealed = false;
+                    if (splitHoverOnly) {
+                        int appsMinX = pb.Left;
+                        int appsMaxX = trayScreenLeft - 12;
+                        bool hasAppsBounds = false;
+                        if (_mainTrayState.HasCachedBounds && _mainTrayState.CachedRight > _mainTrayState.CachedLeft) {
+                            NativeMethods.RECT tr;
+                            if (NativeMethods.GetWindowRect(primaryTray, out tr)) {
+                                appsMinX = tr.Left + _mainTrayState.CachedLeft - 8;
+                                appsMaxX = tr.Left + _mainTrayState.CachedRight + 8;
+                                hasAppsBounds = true;
+                            }
+                        }
+                        bool atAppsBottomEdge = atBottomEdge && !inTrayXEdge && (!config.HoverOnlyInDockArea || !hasAppsBounds || (pt.X >= appsMinX && pt.X <= appsMaxX));
+                        bool inAppsZone = (pt.X >= appsMinX - 4 && pt.X <= appsMaxX + 4) && pt.Y >= dockTop - 16 && pt.Y <= pb.Bottom;
+
+                        if (atAppsBottomEdge) {
+                            _isAppsDockHovered = true;
+                            _lastInAppsZoneTick = now;
+                        } else if ((_overlay != null && !_overlay.IsDisposed && _overlay.IsTrayBarOpen) || (_isAppsDockHovered && inAppsZone)) {
+                            _lastInAppsZoneTick = now;
+                        } else if (_isAppsDockHovered) {
+                            long elapsedApps = (now - _lastInAppsZoneTick) & 0x7FFFFFFF;
+                            if (elapsedApps >= 280) {
+                                _isAppsDockHovered = false;
+                            }
+                        }
+                        _isHoverRevealed = _isAppsDockHovered || _isTrayIslandHovered;
+                    } else {
+                        _isAppsDockHovered = true;
+                        bool inDockZone = inPrimaryX && pt.Y >= dockTop - 16 && pt.Y <= pb.Bottom;
+                        bool atTargetEdge = atBottomEdge;
+                        if (config.HoverOnlyInDockArea && _mainTrayState.HasCachedBounds && _mainTrayState.CachedRight > _mainTrayState.CachedLeft) {
+                            NativeMethods.RECT tr;
+                            if (NativeMethods.GetWindowRect(primaryTray, out tr)) {
+                                int appsMinX = tr.Left + _mainTrayState.CachedLeft - 8;
+                                int appsMaxX = tr.Left + _mainTrayState.CachedRight + 8;
+                                bool inAppsX = (pt.X >= appsMinX && pt.X <= appsMaxX);
+                                bool inIslandX = (config.Mode == 1 && inTrayXEdge);
+                                atTargetEdge = atBottomEdge && (inAppsX || inIslandX);
+                            }
+                        }
+
+                        if (atTargetEdge) {
+                            if (!_isHoverRevealed) Logger.Log("Hover reveal triggered at bottom edge.");
+                            _isHoverRevealed = true;
+                            _lastInDockZoneTick = now;
+                        } else if (isShellDockActive || (_isHoverRevealed && inDockZone)) {
+                            _lastInDockZoneTick = now;
+                        } else if (_isHoverRevealed) {
+                            long elapsed = (now - _lastInDockZoneTick) & 0x7FFFFFFF;
+                            if (elapsed >= 280) {
+                                Logger.Log("Hover hide triggered after cursor left dock zone.");
+                                _isHoverRevealed = false;
+                            }
                         }
                     }
                 } else if (isShellDockActive) {
                     _lastInDockZoneTick = now;
+                    _lastInAppsZoneTick = now;
                 }
 
                 if (!_isHoverRevealed) {
@@ -307,6 +370,8 @@ namespace TaskbarDock {
                         HidePrimaryTrayVisuals(primaryTray);
                         HideOverlay();
                         _isFullscreenHidden = true;
+                    } else {
+                        EnsureOverlaysHiddenIfStranded();
                     }
                     UpdateSecondaryTaskbars(config);
                     return;
@@ -316,6 +381,7 @@ namespace TaskbarDock {
                 }
             } else {
                 _isHoverRevealed = false;
+                _isAppsDockHovered = true;
                 if (_isFullscreenHidden) {
                     Logger.Log("Restoring dock (no foreground fullscreen/maximized window).");
                     RevealPrimaryDockFast(primaryTray, config);
@@ -324,6 +390,20 @@ namespace TaskbarDock {
 
             // 3. Z-order management: keep dock above normal and fullscreen windows when visible
             EnsureTaskbarZOrder(primaryTray, config, forceTopMost: false);
+
+            // If Windows DWM keeps a fullscreen/foreground window above Shell_TrayWnd,
+            // never leave DockFrameOverlay or DockOverlayWindow floating alone on top of it.
+            IntPtr fgCheck = NativeMethods.GetForegroundWindow();
+            if (fgCheck != IntPtr.Zero && fgCheck != primaryTray) {
+                StringBuilder fgSb = new StringBuilder(64);
+                NativeMethods.GetClassName(fgCheck, fgSb, fgSb.Capacity);
+                string fgCls = fgSb.ToString();
+                if (!IsShellOrDockWindow(fgCheck, fgCls) && IsWindowAbove(fgCheck, primaryTray)) {
+                    HideOverlay();
+                    UpdateSecondaryTaskbars(config);
+                    return;
+                }
+            }
 
             // 3b. Keep Windows Search flyout positioned cleanly above the dock (like Start Menu)
             if (searchHwnd != IntPtr.Zero) {
@@ -337,6 +417,95 @@ namespace TaskbarDock {
             UpdateSecondaryTaskbars(config);
         }
 
+        private void GetTrayIslandScreenRange(IntPtr primaryTray, out int trayScreenLeft, out int trayScreenRight, out int dockTop) {
+            var pb = Screen.PrimaryScreen.Bounds;
+            trayScreenLeft = pb.Right - 220;
+            trayScreenRight = pb.Right;
+            dockTop = pb.Bottom - 48;
+
+            NativeMethods.RECT trayRect;
+            if (NativeMethods.GetWindowRect(primaryTray, out trayRect) && trayRect.Width > 0 && trayRect.Height > 0) {
+                if (trayRect.Top > pb.Top && trayRect.Top < pb.Bottom) {
+                    dockTop = trayRect.Top;
+                }
+                IntPtr notifyWnd = NativeMethods.FindWindowEx(primaryTray, IntPtr.Zero, "TrayNotifyWnd", null);
+                if (notifyWnd != IntPtr.Zero && NativeMethods.IsWindowVisible(notifyWnd)) {
+                    NativeMethods.RECT nRect;
+                    if (NativeMethods.GetWindowRect(notifyWnd, out nRect) && nRect.Width > 10) {
+                        trayScreenLeft = nRect.Left - 8;
+                        trayScreenRight = nRect.Right - 8;
+                        return;
+                    }
+                }
+                if (_mainTrayState.HasCachedBounds && _mainTrayState.CachedNotifyLeft >= 0 && _mainTrayState.CachedNotifyRight > _mainTrayState.CachedNotifyLeft) {
+                    trayScreenLeft = trayRect.Left + _mainTrayState.CachedNotifyLeft;
+                    trayScreenRight = trayRect.Left + _mainTrayState.CachedNotifyRight;
+                }
+            }
+        }
+
+        private bool IsTrayIslandPopupOpen(int trayScreenLeft) {
+            IntPtr ov1 = NativeMethods.FindWindow("TopLevelWindowForOverflowXamlIsland", null);
+            if (ov1 != IntPtr.Zero && NativeMethods.IsWindowVisible(ov1)) return true;
+            IntPtr ov2 = NativeMethods.FindWindow("NotifyIconOverflowWindow", null);
+            if (ov2 != IntPtr.Zero && NativeMethods.IsWindowVisible(ov2)) return true;
+
+            IntPtr fg = NativeMethods.GetForegroundWindow();
+            if (fg == IntPtr.Zero) return false;
+            StringBuilder sb = new StringBuilder(64);
+            NativeMethods.GetClassName(fg, sb, sb.Capacity);
+            string cls = sb.ToString();
+            if (cls == "NotifyIconOverflowWindow" || cls == "TopLevelWindowForOverflowXamlIsland") {
+                return true;
+            }
+            string proc = GetProcessNameSafe(fg);
+            if (proc.Equals("ShellExperienceHost", StringComparison.OrdinalIgnoreCase) ||
+                proc.Equals("ShellHost", StringComparison.OrdinalIgnoreCase) ||
+                cls == "Xaml_WindowedPopupClass" ||
+                cls == "#32768") {
+                NativeMethods.RECT r;
+                if (NativeMethods.GetWindowRect(fg, out r) && r.Right >= trayScreenLeft - 120) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private void UpdateSplitTrayIslandHover(IntPtr primaryTray, Config config) {
+            var pb = Screen.PrimaryScreen.Bounds;
+            int trayScreenLeft, trayScreenRight, dockTop;
+            GetTrayIslandScreenRange(primaryTray, out trayScreenLeft, out trayScreenRight, out dockTop);
+
+            long now = Environment.TickCount & 0x7FFFFFFF;
+            NativeMethods.POINT pt;
+            bool popupOpen = IsTrayIslandPopupOpen(trayScreenLeft);
+
+            if (popupOpen) {
+                _isTrayIslandHovered = true;
+                _lastInTrayZoneTick = now;
+                return;
+            }
+
+            if (NativeMethods.GetCursorPos(out pt)) {
+                bool atTrayBottomEdge = pt.X >= trayScreenLeft - 8 && pt.X <= trayScreenRight + 8 &&
+                                        pt.Y >= pb.Bottom - 5 && pt.Y <= pb.Bottom;
+                bool inTrayZone = pt.X >= trayScreenLeft - 12 && pt.X <= trayScreenRight + 12 &&
+                                  pt.Y >= dockTop - 16 && pt.Y <= pb.Bottom;
+
+                if (atTrayBottomEdge) {
+                    _isTrayIslandHovered = true;
+                    _lastInTrayZoneTick = now;
+                } else if (_isTrayIslandHovered && inTrayZone) {
+                    _lastInTrayZoneTick = now;
+                } else if (_isTrayIslandHovered) {
+                    long elapsed = (now - _lastInTrayZoneTick) & 0x7FFFFFFF;
+                    if (elapsed >= 280) {
+                        _isTrayIslandHovered = false;
+                    }
+                }
+            }
+        }
+
         private void RevealPrimaryDockFast(IntPtr primaryTray, Config config) {
             _isFullscreenHidden = false;
             _mainTrayState.Reset();
@@ -346,12 +515,16 @@ namespace TaskbarDock {
             if (_mainTrayState.HasCachedBounds) {
                 NativeMethods.RECT trayRect;
                 if (NativeMethods.GetWindowRect(primaryTray, out trayRect) && trayRect.Width > 0 && trayRect.Height > 0) {
+                    bool showApps = !(config.Mode == 1 && config.SplitTrayHoverOnly && config.AutoHideInFullscreen && _lastWindowFullscreen) ||
+                                    _isAppsDockHovered || _isSearchOpen || (_overlay != null && _overlay.IsTrayBarOpen);
+                    bool showTray = (config.Mode == 1 && _mainTrayState.CachedNotifyLeft >= 0 && _mainTrayState.CachedNotifyRight > _mainTrayState.CachedNotifyLeft) &&
+                                    (!config.SplitTrayHoverOnly || _isTrayIslandHovered);
                     ApplyTaskbarVisuals(
                         primaryTray, _mainTrayState, config, true,
                         trayRect, _mainTrayState.CachedLeft, _mainTrayState.CachedRight,
                         _mainTrayState.CachedTop, _mainTrayState.CachedBottom,
                         _mainTrayState.CachedNotifyLeft, _mainTrayState.CachedNotifyRight,
-                        0);
+                        0, showApps, showTray);
                     AnimateDock(primaryTray, _mainTrayState, config, true, show: true);
                     return;
                 }
@@ -485,6 +658,11 @@ namespace TaskbarDock {
                 return false;
             }
 
+            if (cls == "XamlExplorerHostIslandWindow" || cls == "TaskSwitcherWnd" ||
+                cls == "MultitaskingViewFrame" || cls == "ForegroundStaging") {
+                return _lastWindowFullscreen;
+            }
+
             if (IsShellOrDockWindow(fg, cls)) {
                 isShellDockActive = true;
                 if (_isFullscreenHidden && (fg == primaryTray || cls == "Xaml_WindowedPopupClass")) {
@@ -529,6 +707,14 @@ namespace TaskbarDock {
                     NativeMethods.RECT r;
                     if (NativeMethods.GetWindowRect(fg, out r)) {
                         isFull = (r.Left <= pb.Left && r.Top <= pb.Top && r.Right >= pb.Right && r.Bottom >= pb.Bottom - 2);
+                        if (!isFull) {
+                            IntPtr owner = NativeMethods.GetWindow(fg, NativeMethods.GW_OWNER);
+                            int exStyle = NativeMethods.GetWindowLong(fg, NativeMethods.GWL_EXSTYLE);
+                            bool isPopupOrTool = (owner != IntPtr.Zero) || ((exStyle & NativeMethods.WS_EX_TOOLWINDOW) != 0);
+                            if (isPopupOrTool && HasMaximizedOrFullscreenWindowOnScreen(Screen.PrimaryScreen)) {
+                                isFull = true;
+                            }
+                        }
                     }
                 }
             } catch {
@@ -537,6 +723,16 @@ namespace TaskbarDock {
 
             _lastWindowFullscreen = isFull;
             return isFull;
+        }
+
+        private static bool IsWindowAbove(IntPtr targetAbove, IntPtr targetBelow) {
+            if (targetAbove == IntPtr.Zero || targetBelow == IntPtr.Zero || targetAbove == targetBelow) return false;
+            IntPtr prev = NativeMethods.GetWindow(targetBelow, NativeMethods.GW_HWNDPREV);
+            for (int i = 0; i < 200 && prev != IntPtr.Zero; i++) {
+                if (prev == targetAbove) return true;
+                prev = NativeMethods.GetWindow(prev, NativeMethods.GW_HWNDPREV);
+            }
+            return false;
         }
 
         private void EnsureTaskbarZOrder(IntPtr primaryTray, Config config, bool forceTopMost) {
@@ -558,13 +754,8 @@ namespace TaskbarDock {
                     NativeMethods.GetClassName(fg, sb, sb.Capacity);
                     string cls = sb.ToString();
                     if (!IsShellOrDockWindow(fg, cls) && (cls != "Windows.UI.Core.CoreWindow" || IsStartOrSearchProcess(GetProcessNameSafe(fg)))) {
-                        IntPtr prev = NativeMethods.GetWindow(primaryTray, NativeMethods.GW_HWNDPREV);
-                        for (int i = 0; i < 25 && prev != IntPtr.Zero; i++) {
-                            if (prev == fg) {
-                                needTrayTopMost = true;
-                                break;
-                            }
-                            prev = NativeMethods.GetWindow(prev, NativeMethods.GW_HWNDPREV);
+                        if (IsWindowAbove(fg, primaryTray)) {
+                            needTrayTopMost = true;
                         }
                     }
                 }
@@ -572,6 +763,14 @@ namespace TaskbarDock {
 
             if (needTrayTopMost) {
                 NativeMethods.SetWindowPos(primaryTray, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0, NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+            }
+
+            if (needTrayTopMost && _frameOverlay != null && !_frameOverlay.IsDisposed) {
+                try {
+                    _frameOverlay.BeginInvoke(new Action(() => {
+                        if (_frameOverlay != null && !_frameOverlay.IsDisposed) _frameOverlay.EnsureTopMost();
+                    }));
+                } catch { }
             }
 
             if (_overlay != null && !_overlay.IsDisposed && _overlay.Visible) {
@@ -602,8 +801,19 @@ namespace TaskbarDock {
             int rRight = state.LastRight;
             int rTop = state.LastTop;
             int rBottom = state.LastBottom;
+            int notifyLeft = state.LastTrayNotifyLeft;
+            int notifyRight = state.LastTrayNotifyRight;
+            bool showApps = state.LastShowApps;
+            bool showTray = isPrimary && state.LastShowTray && notifyLeft >= 0 && notifyRight > notifyLeft;
             int rad = config.CornerRadius * 2;
+            int inset = isPrimary ? 1 : 0;
+            int insetRad = isPrimary ? Math.Max(0, rad - 4) : rad;
             int visualMargin = Math.Max(12, config.PaddingHorizontal);
+
+            NativeMethods.RECT trayRect = new NativeMethods.RECT();
+            if (isPrimary) {
+                NativeMethods.GetWindowRect(trayHwnd, out trayRect);
+            }
 
             int steps = show ? 8 : 6;
             int delayMs = 12;
@@ -621,8 +831,27 @@ namespace TaskbarDock {
                 int curTop = rBottom - curH;
                 byte curAlpha = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(config.TaskbarOpacity * factor)));
 
-                IntPtr rgn = NativeMethods.CreateRoundRectRgn(rLeft, curTop, rRight, rBottom, rad, rad);
-                if (isPrimary && config.ShowQuickSettingsButton) {
+                IntPtr rgn = IntPtr.Zero;
+                if (showApps) {
+                    rgn = NativeMethods.CreateRoundRectRgn(rLeft + inset, curTop + inset, rRight - inset, rBottom - inset, insetRad, insetRad);
+                }
+                if (showTray) {
+                    IntPtr rgnTray = NativeMethods.CreateRoundRectRgn(notifyLeft + inset, curTop + inset, notifyRight - inset, rBottom - inset, insetRad, insetRad);
+                    if (rgn != IntPtr.Zero) {
+                        IntPtr combined = NativeMethods.CreateRectRgn(0, 0, 0, 0);
+                        NativeMethods.CombineRgn(combined, rgn, rgnTray, NativeMethods.RGN_OR);
+                        NativeMethods.DeleteObject(rgn);
+                        NativeMethods.DeleteObject(rgnTray);
+                        rgn = combined;
+                    } else {
+                        rgn = rgnTray;
+                    }
+                }
+                if (rgn == IntPtr.Zero) {
+                    rgn = NativeMethods.CreateRectRgn(0, 0, 0, 0);
+                }
+
+                if (isPrimary && showApps && config.ShowQuickSettingsButton) {
                     int btnSize = 26;
                     int bX = rRight - visualMargin - btnSize;
                     int bY = rTop + (rBottom - rTop - btnSize) / 2;
@@ -637,7 +866,21 @@ namespace TaskbarDock {
                 NativeMethods.SetLayeredWindowAttributes(trayHwnd, 0, curAlpha, NativeMethods.LWA_ALPHA);
                 NativeMethods.SetWindowRgn(trayHwnd, rgn, true);
 
-                if (isPrimary && _overlay != null && !_overlay.IsDisposed && (show || _overlay.Visible)) {
+                if (isPrimary && _frameOverlay != null && !_frameOverlay.IsDisposed) {
+                    var appsRect = showApps ? new System.Drawing.Rectangle(trayRect.Left + rLeft, trayRect.Top + curTop, rRight - rLeft, curH) : System.Drawing.Rectangle.Empty;
+                    var tRect = showTray ? new System.Drawing.Rectangle(trayRect.Left + notifyLeft, trayRect.Top + curTop, notifyRight - notifyLeft, curH) : System.Drawing.Rectangle.Empty;
+                    bool frameVis = curAlpha > 8 && (!appsRect.IsEmpty || !tRect.IsEmpty);
+                    int fRad = config.CornerRadius;
+                    try {
+                        _frameOverlay.BeginInvoke(new Action(() => {
+                            if (_frameOverlay != null && !_frameOverlay.IsDisposed) {
+                                _frameOverlay.UpdateFrame(appsRect, tRect, fRad, curAlpha, frameVis);
+                            }
+                        }));
+                    } catch { }
+                }
+
+                if (isPrimary && showApps && _overlay != null && !_overlay.IsDisposed && (show || _overlay.Visible)) {
                     double btnOp = factor;
                     int btnOffset = (int)Math.Round(14.0 * (1.0 - factor));
                     try {
@@ -658,7 +901,7 @@ namespace TaskbarDock {
                 UpdateSingleTaskbar(trayHwnd, state, config, isPrimary);
                 if (isPrimary) {
                     EnsureTaskbarZOrder(trayHwnd, config, forceTopMost: false);
-                    if (_overlay != null && !_overlay.IsDisposed) {
+                    if (showApps && _overlay != null && !_overlay.IsDisposed) {
                         try {
                             _overlay.BeginInvoke(new Action(() => {
                                 if (_overlay != null && !_overlay.IsDisposed) {
@@ -672,6 +915,12 @@ namespace TaskbarDock {
                 } else {
                     EnsureSecondaryZOrder(trayHwnd, config, forceTopMost: false);
                 }
+            } else if (isPrimary && _frameOverlay != null && !_frameOverlay.IsDisposed) {
+                try {
+                    _frameOverlay.BeginInvoke(new Action(() => {
+                        if (_frameOverlay != null && !_frameOverlay.IsDisposed) _frameOverlay.Hide();
+                    }));
+                } catch { }
             }
         }
 
@@ -853,6 +1102,15 @@ namespace TaskbarDock {
                 }
             }
 
+            bool showApps = true;
+            bool showTray = (config.Mode == 1 && isPrimary && notifyLeft >= 0 && notifyRight > notifyLeft);
+            if (isPrimary && config.Mode == 1 && config.SplitTrayHoverOnly) {
+                showTray = showTray && _isTrayIslandHovered;
+                if (config.AutoHideInFullscreen && _lastWindowFullscreen) {
+                    showApps = _isAppsDockHovered || _isSearchOpen || (_overlay != null && _overlay.IsTrayBarOpen);
+                }
+            }
+
             int curExStyle = NativeMethods.GetWindowLong(trayHwnd, NativeMethods.GWL_EXSTYLE);
             bool hasLayered = (curExStyle & NativeMethods.WS_EX_LAYERED) != 0;
 
@@ -868,22 +1126,94 @@ namespace TaskbarDock {
                 state.LastOpacity == config.TaskbarOpacity &&
                 state.LastMarginBottom == config.MarginBottom &&
                 state.LastHasButton == config.ShowQuickSettingsButton &&
+                state.LastShowApps == showApps &&
+                state.LastShowTray == showTray &&
                 state.LastTrayNotifyLeft == notifyLeft &&
                 state.LastTrayNotifyRight == notifyRight) {
                 if (isPrimary && state.LastTrayTop != trayRect.Top) {
                     state.LastTrayTop = trayRect.Top;
-                    UpdateOverlayPos(trayRect.Left + rLeft, trayRect.Top + rTop, trayRect.Left + rRight, trayRect.Top + rBottom, config);
+                    UpdateOverlayPos(trayRect.Left + rLeft, trayRect.Top + rTop, trayRect.Left + rRight, trayRect.Top + rBottom,
+                        notifyLeft, notifyRight, showApps, showTray, config);
                 }
                 return;
             }
 
             // 1. Apply Transparent Glass alpha to Taskbar
-            ApplyTaskbarVisuals(trayHwnd, state, config, isPrimary, trayRect, rLeft, rRight, rTop, rBottom, notifyLeft, notifyRight, initialAlpha);
+            if (isPrimary && state.IsCustomRgnApplied && state.LastShowApps && showApps &&
+                state.LastShowTray != showTray && config.Mode == 1 && config.SplitTrayHoverOnly) {
+                int animNotifyL = showTray ? notifyLeft : state.LastTrayNotifyLeft;
+                int animNotifyR = showTray ? notifyRight : state.LastTrayNotifyRight;
+                if (animNotifyL >= 0 && animNotifyR > animNotifyL) {
+                    AnimateTrayIsland(trayHwnd, trayRect, rLeft, rRight, rTop, rBottom, animNotifyL, animNotifyR, config, showTray);
+                }
+            }
+            ApplyTaskbarVisuals(trayHwnd, state, config, isPrimary, trayRect, rLeft, rRight, rTop, rBottom, notifyLeft, notifyRight, initialAlpha, showApps, showTray);
+        }
+
+        private void AnimateTrayIsland(IntPtr trayHwnd, NativeMethods.RECT trayRect,
+            int rLeft, int rRight, int rTop, int rBottom,
+            int notifyLeft, int notifyRight, Config config, bool show) {
+            int rad = config.CornerRadius * 2;
+            int inset = 1;
+            int insetRad = Math.Max(0, rad - 4);
+            int visualMargin = Math.Max(12, config.PaddingHorizontal);
+
+            int steps = show ? 8 : 6;
+            int delayMs = 12;
+            int minH = 6;
+            int fullH = Math.Max(minH, rBottom - rTop);
+
+            for (int i = 1; i <= steps; i++) {
+                double p = (double)i / steps;
+                double eased = show
+                    ? 1.0 - Math.Pow(1.0 - p, 3.0)
+                    : Math.Pow(p, 2.0);
+                double factor = show ? eased : (1.0 - eased);
+                int curH = minH + (int)Math.Round((fullH - minH) * factor);
+                int curTop = rBottom - curH;
+
+                IntPtr rgnApps = NativeMethods.CreateRoundRectRgn(rLeft + inset, rTop + inset, rRight - inset, rBottom - inset, insetRad, insetRad);
+                IntPtr rgnTray = NativeMethods.CreateRoundRectRgn(notifyLeft + inset, curTop + inset, notifyRight - inset, rBottom - inset, insetRad, insetRad);
+                IntPtr combined = NativeMethods.CreateRectRgn(0, 0, 0, 0);
+                NativeMethods.CombineRgn(combined, rgnApps, rgnTray, NativeMethods.RGN_OR);
+                NativeMethods.DeleteObject(rgnApps);
+                NativeMethods.DeleteObject(rgnTray);
+
+                if (config.ShowQuickSettingsButton) {
+                    int btnSize = 26;
+                    int bX = rRight - visualMargin - btnSize;
+                    int bY = rTop + (rBottom - rTop - btnSize) / 2;
+                    IntPtr btnHole = NativeMethods.CreateRoundRectRgn(bX + 2, bY + 2, bX + btnSize - 2, bY + btnSize - 2, btnSize - 4, btnSize - 4);
+                    IntPtr diffRgn = NativeMethods.CreateRectRgn(0, 0, 0, 0);
+                    NativeMethods.CombineRgn(diffRgn, combined, btnHole, 4);
+                    NativeMethods.DeleteObject(btnHole);
+                    NativeMethods.DeleteObject(combined);
+                    combined = diffRgn;
+                }
+
+                NativeMethods.SetWindowRgn(trayHwnd, combined, true);
+
+                if (_frameOverlay != null && !_frameOverlay.IsDisposed) {
+                    var appsRect = new System.Drawing.Rectangle(trayRect.Left + rLeft, trayRect.Top + rTop, rRight - rLeft, rBottom - rTop);
+                    var tRect = new System.Drawing.Rectangle(trayRect.Left + notifyLeft, trayRect.Top + curTop, notifyRight - notifyLeft, curH);
+                    int fRad = config.CornerRadius;
+                    int fOp = config.TaskbarOpacity;
+                    try {
+                        _frameOverlay.BeginInvoke(new Action(() => {
+                            if (_frameOverlay != null && !_frameOverlay.IsDisposed) {
+                                _frameOverlay.UpdateFrame(appsRect, tRect, fRad, fOp, true);
+                            }
+                        }));
+                    } catch { }
+                }
+
+                Thread.Sleep(delayMs);
+            }
         }
 
         private void ApplyTaskbarVisuals(IntPtr trayHwnd, TrayState state, Config config, bool isPrimary,
             NativeMethods.RECT trayRect, int rLeft, int rRight, int rTop, int rBottom,
-            int notifyLeft, int notifyRight, int initialAlpha) {
+            int notifyLeft, int notifyRight, int initialAlpha, bool showApps = true, bool showTray = false) {
             int targetAlpha = (initialAlpha >= 0) ? initialAlpha : config.TaskbarOpacity;
             try {
                 int exStyle = NativeMethods.GetWindowLong(trayHwnd, NativeMethods.GWL_EXSTYLE);
@@ -893,21 +1223,34 @@ namespace TaskbarDock {
                 NativeMethods.SetLayeredWindowAttributes(trayHwnd, 0, (byte)targetAlpha, NativeMethods.LWA_ALPHA);
             } catch { }
 
-            // 2. Cut Taskbar Region
+            // 2. Cut Taskbar Region (1px inset on primary so vector DockFrameOverlay draws silky anti-aliased edges)
             int rad = config.CornerRadius * 2;
-            IntPtr rgnApps = NativeMethods.CreateRoundRectRgn(rLeft, rTop, rRight, rBottom, rad, rad);
-            IntPtr finalRgn = rgnApps;
+            int inset = isPrimary ? 1 : 0;
+            int insetRad = isPrimary ? Math.Max(0, rad - 4) : rad;
 
-            if (config.Mode == 1 && notifyLeft >= 0 && notifyRight > notifyLeft) {
-                IntPtr rgnTray = NativeMethods.CreateRoundRectRgn(notifyLeft, rTop, notifyRight, rBottom, rad, rad);
-                IntPtr combined = NativeMethods.CreateRectRgn(0, 0, 0, 0);
-                NativeMethods.CombineRgn(combined, rgnApps, rgnTray, NativeMethods.RGN_OR);
-                NativeMethods.DeleteObject(rgnApps);
-                NativeMethods.DeleteObject(rgnTray);
-                finalRgn = combined;
+            IntPtr finalRgn = IntPtr.Zero;
+            if (showApps) {
+                finalRgn = NativeMethods.CreateRoundRectRgn(rLeft + inset, rTop + inset, rRight - inset, rBottom - inset, insetRad, insetRad);
             }
 
-            if (isPrimary && config.ShowQuickSettingsButton) {
+            if (isPrimary && showTray && notifyLeft >= 0 && notifyRight > notifyLeft) {
+                IntPtr rgnTray = NativeMethods.CreateRoundRectRgn(notifyLeft + inset, rTop + inset, notifyRight - inset, rBottom - inset, insetRad, insetRad);
+                if (finalRgn != IntPtr.Zero) {
+                    IntPtr combined = NativeMethods.CreateRectRgn(0, 0, 0, 0);
+                    NativeMethods.CombineRgn(combined, finalRgn, rgnTray, NativeMethods.RGN_OR);
+                    NativeMethods.DeleteObject(finalRgn);
+                    NativeMethods.DeleteObject(rgnTray);
+                    finalRgn = combined;
+                } else {
+                    finalRgn = rgnTray;
+                }
+            }
+
+            if (finalRgn == IntPtr.Zero) {
+                finalRgn = NativeMethods.CreateRectRgn(0, 0, 0, 0);
+            }
+
+            if (isPrimary && showApps && config.ShowQuickSettingsButton) {
                 int visualMargin = Math.Max(12, config.PaddingHorizontal);
                 int btnSize = 26;
                 int bX = rRight - visualMargin - btnSize;
@@ -924,10 +1267,11 @@ namespace TaskbarDock {
             int setRes = NativeMethods.SetWindowRgn(trayHwnd, finalRgn, true);
             Logger.Log(string.Format("SetWindowRgn [{0}, {1}, top={2}, bot={3}] res={4}", rLeft, rRight, rTop, rBottom, setRes));
 
-            // 3. Update Smooth Glass Overlay on primary monitor
+            // 3. Update Smooth Glass Overlay & Vector Frame on primary monitor
             if (isPrimary) {
                 double overlayOp = (initialAlpha == 0) ? 0.0 : 1.0;
-                UpdateOverlayPos(trayRect.Left + rLeft, trayRect.Top + rTop, trayRect.Left + rRight, trayRect.Top + rBottom, config, overlayOp);
+                UpdateOverlayPos(trayRect.Left + rLeft, trayRect.Top + rTop, trayRect.Left + rRight, trayRect.Top + rBottom,
+                    trayRect.Left + notifyLeft, trayRect.Left + notifyRight, showApps, showTray, config, overlayOp);
             }
 
             state.LastLeft = rLeft;
@@ -940,35 +1284,102 @@ namespace TaskbarDock {
             state.LastOpacity = config.TaskbarOpacity;
             state.LastMarginBottom = config.MarginBottom;
             state.LastHasButton = config.ShowQuickSettingsButton;
+            state.LastShowApps = showApps;
+            state.LastShowTray = showTray;
             state.LastTrayNotifyLeft = notifyLeft;
             state.LastTrayNotifyRight = notifyRight;
             state.IsCustomRgnApplied = true;
             state.SaveCache();
         }
 
-        private void UpdateOverlayPos(int left, int top, int right, int bottom, Config config, double targetOpacity = 1.0) {
+        private void UpdateOverlayPos(int left, int top, int right, int bottom, int notifyScreenLeft, int notifyScreenRight, bool showApps, bool showTray, Config config, double targetOpacity = 1.0) {
             Logger.Log(string.Format("UpdateOverlayPos called: [{0}, {1}, {2}, {3}] overlayNull={4}", left, top, right, bottom, (_overlay == null)));
+            if (_frameOverlay != null && !_frameOverlay.IsDisposed) {
+                try {
+                    var appsRect = showApps ? new System.Drawing.Rectangle(left, top, right - left, bottom - top) : System.Drawing.Rectangle.Empty;
+                    var trayRect = (showTray && notifyScreenRight > notifyScreenLeft)
+                        ? new System.Drawing.Rectangle(notifyScreenLeft, top, notifyScreenRight - notifyScreenLeft, bottom - top)
+                        : System.Drawing.Rectangle.Empty;
+                    bool frameVisible = (targetOpacity > 0.05) && (!appsRect.IsEmpty || !trayRect.IsEmpty);
+                    int rad = config.CornerRadius;
+                    int op = config.TaskbarOpacity;
+                    if (_frameOverlay.InvokeRequired) {
+                        _frameOverlay.BeginInvoke(new Action(() => {
+                            if (_frameOverlay != null && !_frameOverlay.IsDisposed) {
+                                _frameOverlay.UpdateFrame(appsRect, trayRect, rad, op, frameVisible);
+                            }
+                        }));
+                    } else {
+                        _frameOverlay.UpdateFrame(appsRect, trayRect, rad, op, frameVisible);
+                    }
+                } catch { }
+            }
+
             if (_overlay == null) return;
             try {
                 if (_overlay.InvokeRequired) {
                     _overlay.BeginInvoke(new Action(() => {
                         try {
                             if (_overlay != null && !_overlay.IsDisposed) {
-                                _overlay.UpdateOverlay(left, top, right, bottom, config, targetOpacity);
+                                if (showApps) {
+                                    _overlay.UpdateOverlay(left, top, right, bottom, config, targetOpacity);
+                                } else {
+                                    _overlay.HideTrayBar();
+                                    if (_overlay.Visible) _overlay.Hide();
+                                }
                             }
                         } catch (Exception ex) {
                             Logger.Log("UpdateOverlay error: " + ex);
                         }
                     }));
                 } else {
-                    _overlay.UpdateOverlay(left, top, right, bottom, config, targetOpacity);
+                    if (showApps) {
+                        _overlay.UpdateOverlay(left, top, right, bottom, config, targetOpacity);
+                    } else {
+                        _overlay.HideTrayBar();
+                        if (_overlay.Visible) _overlay.Hide();
+                    }
                 }
             } catch (Exception ex) {
                 Logger.Log("UpdateOverlayPos error: " + ex);
             }
         }
 
+        private void EnsureOverlaysHiddenIfStranded() {
+            try {
+                if (_frameOverlay != null && !_frameOverlay.IsDisposed && _frameOverlay.Visible) {
+                    if (_frameOverlay.InvokeRequired) {
+                        _frameOverlay.BeginInvoke(new Action(() => {
+                            if (_frameOverlay != null && !_frameOverlay.IsDisposed && _frameOverlay.Visible) _frameOverlay.Hide();
+                        }));
+                    } else {
+                        _frameOverlay.Hide();
+                    }
+                }
+                if (_overlay != null && !_overlay.IsDisposed && _overlay.Visible) {
+                    if (_overlay.InvokeRequired) {
+                        _overlay.BeginInvoke(new Action(() => {
+                            if (_overlay != null && !_overlay.IsDisposed && _overlay.Visible) _overlay.Hide();
+                        }));
+                    } else {
+                        _overlay.Hide();
+                    }
+                }
+            } catch { }
+        }
+
         private void HideOverlay() {
+            if (_frameOverlay != null && !_frameOverlay.IsDisposed) {
+                try {
+                    if (_frameOverlay.InvokeRequired) {
+                        _frameOverlay.BeginInvoke(new Action(() => {
+                            if (_frameOverlay != null && !_frameOverlay.IsDisposed) _frameOverlay.Hide();
+                        }));
+                    } else {
+                        _frameOverlay.Hide();
+                    }
+                } catch { }
+            }
             if (_overlay == null) return;
             try {
                 if (_overlay.InvokeRequired) {
@@ -1105,8 +1516,14 @@ namespace TaskbarDock {
                             s.LastInDockZoneTick = now;
                         } else if (NativeMethods.GetCursorPos(out pt)) {
                             bool inSecX = (pt.X >= sb.Left && pt.X < sb.Right);
+                            if (config.HoverOnlyInDockArea && s.HasCachedBounds && s.CachedRight > s.CachedLeft) {
+                                NativeMethods.RECT secTr;
+                                if (NativeMethods.GetWindowRect(secHwnd, out secTr)) {
+                                    inSecX = (pt.X >= secTr.Left + s.CachedLeft - 8 && pt.X <= secTr.Left + s.CachedRight + 8);
+                                }
+                            }
                             bool atBottomEdge = inSecX && pt.Y >= sb.Bottom - 5 && pt.Y <= sb.Bottom;
-                            bool inDockZone = inSecX && pt.Y >= dockTop - 16 && pt.Y <= sb.Bottom;
+                            bool inDockZone = (pt.X >= sb.Left && pt.X < sb.Right) && pt.Y >= dockTop - 16 && pt.Y <= sb.Bottom;
 
                             if (atBottomEdge) {
                                 s.IsHoverRevealed = true;
@@ -1204,6 +1621,8 @@ namespace TaskbarDock {
             _mainTrayState.Reset();
             _isFullscreenHidden = false;
             _isHoverRevealed = false;
+            _isAppsDockHovered = false;
+            _isTrayIslandHovered = false;
             _lastWindowFullscreen = false;
 
             HideOverlay();

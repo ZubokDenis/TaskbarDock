@@ -6,6 +6,7 @@ namespace TaskbarDock {
     public class Config {
         public bool Enabled = true;
         public int Mode = 0; // 0 = Only Dock (Apps), 1 = Split Dock (Apps + Tray)
+        public bool SplitTrayHoverOnly = false; // In Mode 1, show tray island only when hovering bottom-right edge
         public int CornerRadius = 16;
         public int PaddingHorizontal = 12;
         public int MarginBottom = 4;
@@ -13,6 +14,7 @@ namespace TaskbarDock {
         public int TaskbarOpacity = 235; // 100..255 (235 = ~92%: transparent glass, 100% bright vibrant icons)
         public bool FloatOverWindows = true;
         public bool AutoHideInFullscreen = true;
+        public bool HoverOnlyInDockArea = false;
         public bool ShowQuickSettingsButton = true;
         public bool AutoStart = false;
         public int PollIntervalMs = 200;
@@ -58,6 +60,9 @@ namespace TaskbarDock {
                         case "mode":
                             int.TryParse(val, out cfg.Mode);
                             break;
+                        case "splittrayhoveronly":
+                            bool.TryParse(val, out cfg.SplitTrayHoverOnly);
+                            break;
                         case "cornerradius":
                             int.TryParse(val, out cfg.CornerRadius);
                             break;
@@ -79,6 +84,9 @@ namespace TaskbarDock {
                             break;
                         case "autohideinfullscreen":
                             bool.TryParse(val, out cfg.AutoHideInFullscreen);
+                            break;
+                        case "hoveronlyindockarea":
+                            bool.TryParse(val, out cfg.HoverOnlyInDockArea);
                             break;
                         case "showquicksettingsbutton":
                             bool.TryParse(val, out cfg.ShowQuickSettingsButton);
@@ -115,6 +123,7 @@ namespace TaskbarDock {
                     sw.WriteLine("# TaskbarDock Configuration");
                     sw.WriteLine("Enabled=" + Enabled);
                     sw.WriteLine("Mode=" + Mode + " # 0 = Apps Only, 1 = Split Dock");
+                    sw.WriteLine("SplitTrayHoverOnly=" + SplitTrayHoverOnly);
                     sw.WriteLine("CornerRadius=" + CornerRadius);
                     sw.WriteLine("PaddingHorizontal=" + PaddingHorizontal);
                     sw.WriteLine("MarginBottom=" + MarginBottom + " # distance from bottom of screen (px)");
@@ -122,6 +131,7 @@ namespace TaskbarDock {
                     sw.WriteLine("TaskbarOpacity=" + TaskbarOpacity + " # 100..255 (230 = ~90% glass)");
                     sw.WriteLine("FloatOverWindows=" + FloatOverWindows);
                     sw.WriteLine("AutoHideInFullscreen=" + AutoHideInFullscreen);
+                    sw.WriteLine("HoverOnlyInDockArea=" + HoverOnlyInDockArea);
                     sw.WriteLine("ShowQuickSettingsButton=" + ShowQuickSettingsButton);
                     sw.WriteLine("PollIntervalMs=" + PollIntervalMs);
                     sw.WriteLine("AutoStart=" + AutoStart);
@@ -132,6 +142,11 @@ namespace TaskbarDock {
         }
 
         public static bool CheckAutoStart() {
+            try {
+                if (RunHiddenCommand("schtasks.exe", "/Query /TN \"" + AppName + "\"") == 0) {
+                    return true;
+                }
+            } catch { }
             try {
                 using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKeyPath, false)) {
                     if (key != null) {
@@ -144,18 +159,69 @@ namespace TaskbarDock {
         }
 
         public static void SetAutoStart(bool enable) {
+            string exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
+            bool taskOk = false;
             try {
-                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKeyPath, true)) {
-                    if (key != null) {
-                        if (enable) {
-                            string exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
-                            key.SetValue(AppName, "\"" + exePath + "\"");
-                        } else {
-                            key.DeleteValue(AppName, false);
-                        }
+                if (enable) {
+                    string args = "/Create /TN \"" + AppName + "\" /TR \"\\\"" + exePath + "\\\"\" /SC ONLOGON /F";
+                    taskOk = (RunHiddenCommand("schtasks.exe", args) == 0);
+                    if (taskOk) {
+                        // Remove legacy Registry Run entry so Windows StartupDelay is bypassed
+                        DeleteRunKey();
+                        TryPrecompileNgenAsync(exePath);
                     }
+                } else {
+                    RunHiddenCommand("schtasks.exe", "/Delete /TN \"" + AppName + "\" /F");
+                    DeleteRunKey();
+                    return;
                 }
             } catch { }
+
+            if (enable && !taskOk) {
+                // Fallback to Registry Run if Task Scheduler is restricted
+                try {
+                    using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKeyPath, true)) {
+                        if (key != null) {
+                            key.SetValue(AppName, "\"" + exePath + "\"");
+                        }
+                    }
+                } catch { }
+            }
+        }
+
+        private static void DeleteRunKey() {
+            try {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKeyPath, true)) {
+                    if (key != null) key.DeleteValue(AppName, false);
+                }
+            } catch { }
+        }
+
+        private static int RunHiddenCommand(string fileName, string args) {
+            var psi = new System.Diagnostics.ProcessStartInfo {
+                FileName = fileName,
+                Arguments = args,
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using (var p = System.Diagnostics.Process.Start(psi)) {
+                if (p == null) return -1;
+                p.WaitForExit(3000);
+                return p.HasExited ? p.ExitCode : -1;
+            }
+        }
+
+        private static void TryPrecompileNgenAsync(string exePath) {
+            System.Threading.ThreadPool.QueueUserWorkItem(_ => {
+                try {
+                    string ngen = @"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\ngen.exe";
+                    if (File.Exists(ngen)) {
+                        RunHiddenCommand(ngen, "install \"" + exePath + "\" /nologo /silent");
+                    }
+                } catch { }
+            });
         }
     }
 }

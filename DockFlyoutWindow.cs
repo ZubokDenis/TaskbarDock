@@ -146,6 +146,7 @@ namespace TaskbarDock {
             ApplyDockTheme();
             BuildContent(activeLangCode ?? "RUS");
 
+            _rootBorder.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             this.UpdateLayout();
             ComputeAnchorPosition(out _targetLeft, out _targetTop);
 
@@ -168,6 +169,7 @@ namespace TaskbarDock {
                 this.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => {
                     if (!this.IsVisible || _isClosingAnim || Volatile.Read(ref _animGen) != gen) return;
 
+                    ComputeAnchorPosition(out _targetLeft, out _targetTop);
                     int startY = _targetTop + 8;
                     var ptStart = new NativeMethods.POINT(_targetLeft, startY);
                     var bfStart = new NativeMethods.BLENDFUNCTION {
@@ -180,17 +182,23 @@ namespace TaskbarDock {
 
                     RunUlwAnimation(gen, _targetLeft, startY, _targetTop, 0, 255, 150, easeOut: true, onCompleted: () => {
                         if (!this.IsVisible || _isClosingAnim) return;
-                        this.Left = _targetLeft;
-                        this.Top = _targetTop;
+                        double dpi = NativeMethods.GetWindowDpiScale(_hwnd);
+                        this.Left = _targetLeft / dpi;
+                        this.Top = _targetTop / dpi;
                         _rootBorder.IsHitTestVisible = true;
                     });
                 }));
             } else {
-                this.Left = _targetLeft;
-                this.Top = _targetTop;
+                Interlocked.Increment(ref _animGen);
+                double dpi = NativeMethods.GetWindowDpiScale(_hwnd);
+                this.Left = _targetLeft / dpi;
+                this.Top = _targetTop / dpi;
                 _rootBorder.IsHitTestVisible = true;
                 NativeMethods.SetForegroundWindow(_hwnd);
                 this.Activate();
+                this.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() => {
+                    if (this.IsVisible && !_isClosingAnim) PositionAboveAnchor();
+                }));
             }
 
             if (kind == FlyoutKind.Calendar) _clockTimer.Start();
@@ -273,9 +281,11 @@ namespace TaskbarDock {
         }
 
         private void ComputeAnchorPosition(out int outLeft, out int outTop) {
+            _rootBorder.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             this.UpdateLayout();
-            double w = this.ActualWidth > 0 ? this.ActualWidth : this.DesiredSize.Width;
-            double h = this.ActualHeight > 0 ? this.ActualHeight : this.DesiredSize.Height;
+            double dpi = NativeMethods.GetWindowDpiScale(_hwnd);
+            double w = (this.ActualWidth > 0 ? this.ActualWidth : _rootBorder.DesiredSize.Width) * dpi;
+            double h = (this.ActualHeight > 0 ? this.ActualHeight : _rootBorder.DesiredSize.Height) * dpi;
             var pb = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
 
             double left = _anchorCenterX - w / 2.0;
@@ -291,8 +301,9 @@ namespace TaskbarDock {
 
         private void PositionAboveAnchor() {
             ComputeAnchorPosition(out _targetLeft, out _targetTop);
-            this.Left = _targetLeft;
-            this.Top = _targetTop;
+            double dpi = NativeMethods.GetWindowDpiScale(_hwnd);
+            this.Left = _targetLeft / dpi;
+            this.Top = _targetTop / dpi;
         }
 
         private void BuildContent(string activeLangCode) {
@@ -683,6 +694,8 @@ namespace TaskbarDock {
                     if (!this.Dispatcher.HasShutdownStarted) {
                         this.Dispatcher.BeginInvoke(new Action(() => {
                             if (_kind != FlyoutKind.Network || !this.IsVisible) return;
+                            Interlocked.Increment(ref _animGen);
+                            _rootBorder.IsHitTestVisible = true;
                             _cachedWifi = nets;
                             BuildContent("");
                             PositionAboveAnchor();
